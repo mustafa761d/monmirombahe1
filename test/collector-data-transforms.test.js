@@ -1,0 +1,2082 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const TrafficCollector = require('../src/collectors/traffic');
+
+test('traffic collector emits normalized socket and WAN payloads from a poll cycle', () => {
+  const socketEmits = [];
+  const broadcastEmits = [];
+  const state = {};
+  const ros = { connected: true, on() {} };
+  const fakeSocket = { emit(ev, data) { socketEmits.push({ ev, data }); } };
+  const io = {
+    engine: { clientsCount: 1 },
+    emit(ev, data) { broadcastEmits.push({ ev, data }); },
+  };
+  const collector = new TrafficCollector({ ros, io, defaultIf: 'wan', historyMinutes: 1, state });
+  collector.subscriptions.set('socket-1', { ifName: 'wan', socket: fakeSocket });
+
+  collector._processPacket('wan', {
+    'rx-bits-per-second': '27.8kbps',
+    'tx-bits-per-second': '1.5Mbps',
+    running: 'true',
+    disabled: 'false',
+  });
+
+  assert.equal(socketEmits.length, 1);
+  assert.equal(socketEmits[0].ev, 'traffic:update');
+  assert.equal(socketEmits[0].data.ifName, 'wan');
+  assert.equal(socketEmits[0].data.rx_mbps, 0.028);
+  assert.equal(socketEmits[0].data.tx_mbps, 1.5);
+  assert.equal(socketEmits[0].data.running, true);
+  assert.equal(socketEmits[0].data.disabled, false);
+
+  assert.equal(broadcastEmits.length, 1);
+  assert.equal(broadcastEmits[0].ev, 'wan:status');
+  assert.equal(broadcastEmits[0].data.ifName, 'wan');
+  assert.equal(broadcastEmits[0].data.running, true);
+
+  const history = collector.hist.get('wan').toArray();
+  assert.equal(history.length, 1);
+  assert.equal(history[0].rx_mbps, 0.028);
+  assert.equal(history[0].tx_mbps, 1.5);
+  assert.equal(typeof state.lastTrafficTs, 'number');
+  assert.equal(state.lastTrafficErr, null);
+});
+
+test('traffic collector calls onSample before idle gate', () => {
+  const samples = [];
+  const ros = { connected: true, on() {} };
+  const io  = { engine: { clientsCount: 0 }, emit() {} }; // idle — no connected clients
+  const collector = new TrafficCollector({
+    ros, io, defaultIf: 'wan', historyMinutes: 1, state: {},
+    onSample: (ifName, rxMbps, txMbps, ts) => samples.push({ ifName, rxMbps, txMbps, ts }),
+  });
+
+  collector._processPacket('wan', { 'rx-bits-per-second': '1000000', 'tx-bits-per-second': '500000', running: 'true', disabled: 'false' });
+
+  assert.equal(samples.length, 1, 'onSample fires even when clientsCount is 0');
+  assert.equal(samples[0].ifName, 'wan');
+  assert.equal(samples[0].rxMbps, 1);
+  assert.equal(samples[0].txMbps, 0.5);
+  assert.equal(typeof samples[0].ts, 'number');
+  // Ring buffer must also accumulate regardless of idle state
+  const buf = collector.hist.get('wan');
+  assert.ok(buf, 'ring buffer created for interface');
+  assert.equal(buf.toArray().length, 1, 'ring buffer has one entry when clientsCount is 0');
+});
+
+test('traffic collector preloadHistory seeds ring buffer from DB rows', () => {
+  const ros = { connected: true, on() {} };
+  const io  = { engine: { clientsCount: 0 }, emit() {} };
+  const collector = new TrafficCollector({ ros, io, defaultIf: 'wan', historyMinutes: 1, state: {} });
+
+  const rows = [
+    { ts: 1000, rx_mbps: 0.5, tx_mbps: 0.1 },
+    { ts: 2000, rx_mbps: 1.0, tx_mbps: 0.2 },
+    { ts: 3000, rx_mbps: 1.5, tx_mbps: 0.3 },
+  ];
+  collector.preloadHistory('wan', rows);
+
+  const pts = collector.hist.get('wan').toArray();
+  assert.equal(pts.length, 3);
+  assert.equal(pts[0].ts, 1000);
+  assert.equal(pts[2].rx_mbps, 1.5);
+});
+
+test('traffic collector treats missing or zero traffic fields as zero Mbps', () => {
+  const socketEmits = [];
+  const fakeSocket2 = { emit(ev, data) { socketEmits.push({ ev, data }); } };
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, emit() {} };
+  const collector = new TrafficCollector({ ros, io, defaultIf: 'wan', historyMinutes: 1, state: {} });
+  collector.subscriptions.set('socket-1', { ifName: 'wan', socket: fakeSocket2 });
+
+  collector._processPacket('wan', {
+    'rx-bits-per-second': undefined,
+    'tx-bits-per-second': '0',
+    running: false,
+    disabled: true,
+  });
+
+  assert.equal(socketEmits[0].data.rx_mbps, 0);
+  assert.equal(socketEmits[0].data.tx_mbps, 0);
+  assert.equal(socketEmits[0].data.running, false);
+  assert.equal(socketEmits[0].data.disabled, true);
+});
+
+// --- System Collector ---
+const SystemCollector = require('../src/collectors/system');
+
+test('system collector parses CPU, memory, and HDD percentages', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [{ name: 'cpu-temperature', value: '47' }];
+  collector._lastUpdateRow = { 'latest-version': '7.17', status: 'New version is available' };
+  collector._processRow({ 'cpu-load': '42', 'total-memory': '1073741824', 'free-memory': '536870912', 'total-hdd-space': '134217728', 'free-hdd-space': '67108864', version: '7.16 (stable)', uptime: '3d12h', 'board-name': 'RB4011', 'cpu-count': '4', 'cpu-frequency': '1400' });
+
+  assert.equal(emitted.length, 1);
+  const d = emitted[0].data;
+  assert.equal(d.cpuLoad, 42);
+  assert.equal(d.memPct, 50);
+  assert.equal(d.hddPct, 50);
+  assert.equal(d.tempC, 47);
+  assert.equal(d.version, '7.16 (stable)');
+  assert.equal(d.updateAvailable, true);
+  assert.equal(d.latestVersion, '7.17');
+  assert.equal(d.boardName, 'RB4011');
+  assert.equal(d.cpuCount, 4);
+});
+
+test('system collector handles zero total memory without division by zero', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [];
+  collector._lastUpdateRow = {};
+  collector._processRow({ 'cpu-load': '0', 'total-memory': '0' });
+
+  const d = emitted[0].data;
+  assert.equal(d.memPct, 0);
+  assert.equal(d.hddPct, 0);
+  assert.equal(d.cpuLoad, 0);
+});
+
+test('system collector returns null temperature when health data is missing (virtualized RouterOS)', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [];
+  collector._lastUpdateRow = {};
+  collector._processRow({ 'cpu-load': '10', 'total-memory': '1000000', 'free-memory': '500000', version: '7.16' });
+
+  assert.equal(emitted[0].data.tempC, null);
+});
+
+test('system collector returns null temperature when health query fails entirely', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [];
+  collector._lastUpdateRow = { 'latest-version': '7.16', status: 'System is already up to date' };
+  collector._processRow({ 'cpu-load': '5', 'total-memory': '1000000', 'free-memory': '500000', version: '7.16' });
+
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].data.tempC, null);
+  assert.equal(emitted[0].data.cpuLoad, 5);
+});
+
+test('system collector detects no update when versions match', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [];
+  collector._lastUpdateRow = { 'latest-version': '7.16', status: 'System is already up to date' };
+  collector._processRow({ version: '7.16 (stable)', 'cpu-load': '0', 'total-memory': '1' });
+
+  assert.equal(emitted[0].data.updateAvailable, false);
+});
+
+test('system collector handles health items without temperature name', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [{ name: 'voltage', value: '24' }, { name: 'fan-speed', value: '3500' }];
+  collector._lastUpdateRow = {};
+  collector._processRow({ version: '7.16', 'cpu-load': '0', 'total-memory': '1' });
+
+  assert.equal(emitted[0].data.tempC, null);
+});
+
+test('system collector includes arch, serial, and license level in payload', () => {
+  const emitted = [];
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const ros = { connected: true, on() {} };
+  const collector = new SystemCollector({ ros, io, pollMs: 5000, state: {} });
+  collector._lastUpdateFetch = Date.now();
+  collector._lastHealth = [];
+  collector._lastUpdateRow = {};
+  collector._staticSerial  = 'ABC1234XYZ';
+  collector._staticLicense = '6';
+  collector._staticFetched = true;
+  collector._processRow({ 'cpu-load': '0', 'total-memory': '1', 'architecture-name': 'arm64' });
+  assert.equal(emitted[0].data.arch, 'arm64');
+  assert.equal(emitted[0].data.serial, 'ABC1234XYZ');
+  assert.equal(emitted[0].data.licenseLevel, '6');
+});
+
+// --- Connections Collector ---
+const ConnectionsCollector = require('../src/collectors/connections');
+
+test('connections collector counts protocols correctly including case-insensitive icmp', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '1.1.1.1', protocol: 'tcp' },
+      { '.id': '*2', 'src-address': '192.168.1.10', 'dst-address': '8.8.8.8', protocol: 'UDP' },
+      { '.id': '*3', 'src-address': '192.168.1.10', 'dst-address': '9.9.9.9', protocol: 'icmpv6' },
+      { '.id': '*4', 'src-address': '192.168.1.10', 'dst-address': '4.4.4.4', protocol: 'gre' },
+    ],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 5, state: {},
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: { getNameByIP: () => null, getNameByMAC: () => null },
+    arp: { getByIP: () => null },
+  });
+  await collector.tick();
+
+  const p = emitted[0].data.protoCounts;
+  assert.equal(p.tcp, 1);
+  assert.equal(p.udp, 1);
+  assert.equal(p.icmp, 1);
+  assert.equal(p.other, 1);
+});
+
+test('connections collector classifies LAN sources and WAN destinations using CIDRs', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '1.1.1.1', protocol: 'tcp', 'dst-port': '443' },
+      { '.id': '*2', 'src-address': '10.0.0.5', 'dst-address': '192.168.1.10', protocol: 'tcp', 'dst-port': '80' },
+    ],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 10, state: {},
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: { getNameByIP: () => null, getNameByMAC: () => null },
+    arp: { getByIP: () => null },
+  });
+  await collector.tick();
+
+  const d = emitted[0].data;
+  assert.equal(d.topSources.length, 1);
+  assert.equal(d.topSources[0].ip, '192.168.1.10');
+  assert.equal(d.topSources[0].count, 1);
+  assert.ok(d.topDestinations.length >= 1);
+});
+
+test('connections collector uses field fallback chain for src/dst/protocol', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { '.id': '*1', src: '192.168.1.10', dst: '1.1.1.1', 'ip-protocol': 'tcp', port: '443' },
+    ],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 5, state: {},
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: { getNameByIP: () => null, getNameByMAC: () => null },
+    arp: { getByIP: () => null },
+  });
+  await collector.tick();
+
+  const d = emitted[0].data;
+  assert.equal(d.protoCounts.tcp, 1);
+  assert.equal(d.topSources.length, 1);
+});
+
+test('connections collector tracks new connections since last poll', async () => {
+  let callNum = 0;
+  const responses = [
+    [{ '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '1.1.1.1', protocol: 'tcp' }],
+    [{ '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '1.1.1.1', protocol: 'tcp' },
+     { '.id': '*2', 'src-address': '192.168.1.10', 'dst-address': '8.8.8.8', protocol: 'udp' }],
+  ];
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => responses[callNum++],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 5, state: {},
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: { getNameByIP: () => null, getNameByMAC: () => null },
+    arp: { getByIP: () => null },
+  });
+
+  await collector.tick();
+  assert.equal(emitted[0].data.newSinceLast, 1);
+
+  collector.lastPayload = null; // reset so tick() proceeds despite stream guard
+  await collector.tick();
+  assert.equal(emitted[1].data.newSinceLast, 1);
+});
+
+test('connections collector resolves names via DHCP leases then ARP fallback', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '1.1.1.1', protocol: 'tcp' },
+      { '.id': '*2', 'src-address': '192.168.1.11', 'dst-address': '1.1.1.1', protocol: 'tcp' },
+      { '.id': '*3', 'src-address': '192.168.1.12', 'dst-address': '1.1.1.1', protocol: 'tcp' },
+    ],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 10, state: {},
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: {
+      getNameByIP: (ip) => ip === '192.168.1.10' ? { name: 'laptop', mac: 'AA:BB:CC:DD:EE:FF' } : null,
+      getNameByMAC: (mac) => mac === '11:22:33:44:55:66' ? { name: 'phone' } : null,
+    },
+    arp: {
+      getByIP: (ip) => ip === '192.168.1.11' ? { mac: '11:22:33:44:55:66' } : null,
+    },
+  });
+  await collector.tick();
+
+  const sources = emitted[0].data.topSources;
+  const byIp = Object.fromEntries(sources.map(s => [s.ip, s]));
+  assert.equal(byIp['192.168.1.10'].name, 'laptop');
+  assert.equal(byIp['192.168.1.11'].name, 'phone');
+  assert.equal(byIp['192.168.1.12'].name, '192.168.1.12');
+});
+
+test('connections collector emits IPv6 destination keys, top ports, and geo aggregates', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '2001:db8::1', protocol: 'tcp', 'dst-port': '443' },
+      { '.id': '*2', 'src-address': '192.168.1.11', 'dst-address': '2001:db8::1', protocol: 'tcp', 'dst-port': '443' },
+      { '.id': '*3', 'src-address': '192.168.1.12', 'dst-address': '198.51.100.2', protocol: 'udp', 'dst-port': '53' },
+    ],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 10, state: {},
+    geoLookup: (ip) => {
+      if (ip === '2001:db8::1') return { country: 'ZZ', city: 'Lab City' };
+      if (ip === '198.51.100.2') return { country: 'YY', city: 'Edge Town' };
+      return null;
+    },
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: { getNameByIP: () => null, getNameByMAC: () => null },
+    arp: { getByIP: () => null },
+  });
+  await collector.tick();
+
+  const payload = emitted[0].data;
+  assert.equal(payload.topDestinations[0].key, '[2001:db8::1]:443/tcp');
+  assert.equal(payload.topDestinations[0].country, 'ZZ');
+  assert.equal(payload.topDestinations[0].city, 'Lab City');
+  assert.deepEqual(payload.topDestinations[0].proto, { tcp: 2, udp: 0, other: 0 });
+  assert.deepEqual(payload.topPorts, [{ port: '443', count: 2 }, { port: '53', count: 1 }]);
+  assert.deepEqual(payload.topCountries, [
+    { cc: 'ZZ', city: 'Lab City', count: 2, proto: { tcp: 2, udp: 0, other: 0 }, orgs: [] },
+    { cc: 'YY', city: 'Edge Town', count: 1, proto: { tcp: 0, udp: 1, other: 0 }, orgs: [] },
+  ]);
+});
+
+test('connections collector caps work honestly by excluding truncated destinations from aggregates', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { '.id': '*1', 'src-address': '192.168.1.10', 'dst-address': '198.51.100.1', protocol: 'tcp', 'dst-port': '443' },
+      { '.id': '*2', 'src-address': '192.168.1.11', 'dst-address': '198.51.100.2', protocol: 'udp', 'dst-port': '53' },
+      { '.id': '*3', 'src-address': '192.168.1.12', 'dst-address': '198.51.100.3', protocol: 'tcp', 'dst-port': '80' },
+    ],
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    sockets: { adapter: { rooms: new Map() } },
+    to(room) { return { emit() {} }; },
+    emit(ev, data) { emitted.push({ ev, data }); },
+  };
+  const collector = new ConnectionsCollector({
+    ros, io, pollMs: 5000, topN: 10, maxConns: 2, state: {},
+    geoLookup: (ip) => ({ country: ip.endsWith('.3') ? 'TRUNC' : 'KEPT', city: ip }),
+    dhcpNetworks: { getLanCidrs: () => ['192.168.1.0/24'] },
+    dhcpLeases: { getNameByIP: () => null, getNameByMAC: () => null },
+    arp: { getByIP: () => null },
+  });
+  await collector.tick();
+
+  const payload = emitted[0].data;
+  assert.equal(payload.processingCapped, true);
+  assert.equal(payload.processed, 2);
+  assert.ok(!payload.topDestinations.some(d => d.key.includes('198.51.100.3')));
+  assert.ok(!payload.topCountries.some(c => c.cc === 'TRUNC'));
+  assert.deepEqual(payload.topPorts, [{ port: '443', count: 1 }, { port: '53', count: 1 }]);
+});
+
+// --- Firewall Collector ---
+const FirewallCollector = require('../src/collectors/firewall');
+
+test('firewall collector calculates delta packets between polls', async () => {
+  const emitted = [];
+  let loadNum = 0;
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async (cmd) => {
+      if (cmd.includes('filter')) return loadNum === 0
+        ? [{ '.id': '*1', chain: 'forward', action: 'accept', packets: '100', bytes: '50000', disabled: 'false' }]
+        : [{ '.id': '*1', chain: 'forward', action: 'accept', packets: '150', bytes: '75000', disabled: 'false' }];
+      return []; // nat, mangle empty
+    },
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    emit(ev, data) { emitted.push({ ev, data }); },
+    to(room) {
+      const chain = { to() { return chain; }, emit(ev, data) { emitted.push({ ev, data }); } };
+      return chain;
+    },
+  };
+  const collector = new FirewallCollector({ ros, io, pollMs: 10000, state: {}, topN: 10 });
+
+  await collector._loadInitial();
+  assert.equal(emitted[0].data.filter[0].deltaPackets, 0); // no previous
+  loadNum++;
+
+  await collector._loadInitial();
+  assert.equal(emitted[1].data.filter[0].deltaPackets, 50); // 150 - 100
+});
+
+test('firewall collector clamps negative delta to zero on counter reset', async () => {
+  const emitted = [];
+  let loadNum = 0;
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async (cmd) => {
+      if (cmd.includes('filter')) return loadNum === 0
+        ? [{ '.id': '*1', chain: 'forward', action: 'accept', packets: '1000', bytes: '50000', disabled: 'false' }]
+        : [{ '.id': '*1', chain: 'forward', action: 'accept', packets: '10', bytes: '500', disabled: 'false' }];
+      return [];
+    },
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    emit(ev, data) { emitted.push({ ev, data }); },
+    to(room) {
+      const chain = { to() { return chain; }, emit(ev, data) { emitted.push({ ev, data }); } };
+      return chain;
+    },
+  };
+  const collector = new FirewallCollector({ ros, io, pollMs: 10000, state: {}, topN: 10 });
+
+  await collector._loadInitial();
+  loadNum++;
+  await collector._loadInitial();
+
+  assert.equal(emitted[1].data.filter[0].deltaPackets, 0);
+});
+
+test('firewall collector filters out disabled rules', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async (cmd) => {
+      if (cmd.includes('filter')) return [
+        { '.id': '*1', chain: 'forward', action: 'accept', packets: '100', disabled: 'true' },
+        { '.id': '*2', chain: 'forward', action: 'drop', packets: '50', disabled: 'false' },
+        { '.id': '*3', chain: 'forward', action: 'log', packets: '25', disabled: true },
+      ];
+      return [];
+    },
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    emit(ev, data) { emitted.push({ ev, data }); },
+    to(room) {
+      const chain = { to() { return chain; }, emit(ev, data) { emitted.push({ ev, data }); } };
+      return chain;
+    },
+  };
+  const collector = new FirewallCollector({ ros, io, pollMs: 10000, state: {}, topN: 10 });
+  await collector._loadInitial();
+
+  assert.equal(emitted[0].data.filter.length, 1);
+  assert.equal(emitted[0].data.filter[0].id, '*2');
+});
+
+test('firewall collector prunes stale entries from prevCounts', async () => {
+  const emitted = [];
+  let loadNum = 0;
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async (cmd) => {
+      if (cmd.includes('filter')) return loadNum === 0
+        ? [{ '.id': '*1', packets: '100', disabled: 'false' }, { '.id': '*2', packets: '200', disabled: 'false' }]
+        : [{ '.id': '*2', packets: '250', disabled: 'false' }];
+      return [];
+    },
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    emit(ev, data) { emitted.push({ ev, data }); },
+    to(room) {
+      const chain = { to() { return chain; }, emit(ev, data) { emitted.push({ ev, data }); } };
+      return chain;
+    },
+  };
+  const collector = new FirewallCollector({ ros, io, pollMs: 10000, state: {}, topN: 10 });
+
+  await collector._loadInitial();
+  assert.ok(collector.prevCounts.has('*1'));
+  assert.ok(collector.prevCounts.has('*2'));
+  loadNum++;
+
+  await collector._loadInitial();
+  assert.ok(!collector.prevCounts.has('*1'), 'stale *1 should be pruned');
+  assert.ok(collector.prevCounts.has('*2'));
+});
+
+test('firewall collector includes raw table in payload and counter poll', async () => {
+  // Verifies that /ip/firewall/raw rules are loaded, emitted in the payload,
+  // and included in prevCounts / counter-poll just like filter/nat/mangle.
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async (cmd) => {
+      if (cmd.includes('/filter')) return [{ '.id': '*F1', chain: 'forward', action: 'accept', packets: '10', bytes: '1000', disabled: 'false' }];
+      if (cmd.includes('/nat'))    return [];
+      if (cmd.includes('/mangle')) return [];
+      if (cmd.includes('/raw'))    return [{ '.id': '*R1', chain: 'prerouting', action: 'notrack', packets: '50', bytes: '5000', disabled: 'false' }];
+      return [];
+    },
+  };
+  const io = {
+    engine: { clientsCount: 1 },
+    emit(ev, data) { emitted.push({ ev, data }); },
+    to(room) {
+      const chain = { to() { return chain; }, emit(ev, data) { emitted.push({ ev, data }); } };
+      return chain;
+    },
+  };
+  const collector = new FirewallCollector({ ros, io, pollMs: 10000, state: {}, topN: 10 });
+
+  await collector._loadInitial();
+
+  assert.equal(emitted.length, 1, 'one emit after _loadInitial');
+  const payload = emitted[0].data;
+
+  // raw array present and correctly parsed
+  assert.ok(Array.isArray(payload.raw), 'payload.raw is an array');
+  assert.equal(payload.raw.length, 1, 'one raw rule');
+  assert.equal(payload.raw[0].id, '*R1');
+  assert.equal(payload.raw[0].chain, 'prerouting');
+  assert.equal(payload.raw[0].action, 'notrack');
+  assert.equal(payload.raw[0].packets, 50);
+  assert.equal(payload.raw[0].bytes, 5000);
+
+  // filter rule still present
+  assert.equal(payload.filter.length, 1, 'filter rule still present');
+
+  // raw rule tracked in prevCounts
+  assert.ok(collector.prevCounts.has('*R1'), 'raw rule tracked in prevCounts');
+
+  // activeTable field present in payload
+  assert.ok('activeTable' in payload, 'payload includes activeTable');
+});
+
+// --- Ping Collector ---
+const PingCollector = require('../src/collectors/ping');
+
+test('ping collector processes reply packets and tracks RTT and loss', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new PingCollector({ ros, io, pollMs: 10000, state: {}, target: '1.1.1.1' });
+
+  collector._processPacket({ status: 'replied', time: '3ms' });
+  collector._processPacket({ status: 'replied', time: '5ms' });
+  collector._processPacket({ status: 'replied', time: '4ms' });
+
+  // rtt reflects the last emitted packet; loss = 0 (3/3 replied)
+  assert.equal(emitted[emitted.length - 1].data.rtt, 4);
+  assert.equal(emitted[emitted.length - 1].data.loss, 0);
+});
+
+test('ping collector calculates loss percentage', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new PingCollector({ ros, io, pollMs: 10000, state: {}, target: '1.1.1.1' });
+
+  collector._processPacket({ status: 'replied', time: '3ms' });
+  collector._processPacket({ status: 'timeout' });
+  collector._processPacket({ status: 'timeout' });
+
+  // 2 out of 3 lost → 67%
+  assert.equal(emitted[emitted.length - 1].data.loss, 67);
+});
+
+test('ping collector returns null rtt and 100% loss on no replies', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new PingCollector({ ros, io, pollMs: 10000, state: {}, target: '1.1.1.1' });
+
+  collector._processPacket({ status: 'timeout' });
+  collector._processPacket({ status: 'timeout' });
+  collector._processPacket({ status: 'timeout' });
+
+  assert.equal(emitted[emitted.length - 1].data.rtt, null);
+  assert.equal(emitted[emitted.length - 1].data.loss, 100);
+});
+
+test('ping collector parses rtt from response-time field when time is absent', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new PingCollector({ ros, io, pollMs: 10000, state: {}, target: '1.1.1.1' });
+
+  collector._processPacket({ status: 'replied', 'response-time': '10ms' });
+  collector._processPacket({ status: 'replied', 'response-time': '20ms' });
+
+  // rtt from last packet; both replied → 0% loss
+  assert.equal(emitted[emitted.length - 1].data.rtt, 20);
+  assert.equal(emitted[emitted.length - 1].data.loss, 0);
+});
+
+test('ping collector maintains bounded history', () => {
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit() {} };
+  const collector = new PingCollector({ ros, io, pollMs: 10000, state: {}, target: '1.1.1.1' });
+
+  for (let i = 0; i < 65; i++) {
+    collector._processPacket({ status: 'replied', time: '5ms' });
+  }
+
+  assert.equal(collector.history.toArray().length, 60);
+  const h = collector.getHistory();
+  assert.equal(h.target, '1.1.1.1');
+  assert.equal(h.history.length, 60);
+});
+
+// --- Top Talkers Collector ---
+const TopTalkersCollector = require('../src/collectors/talkers');
+
+test('talkers collector calculates throughput rate between polls', () => {
+  // The stream delivers rate-up/rate-down (bits/second) per device directly.
+  // tx_mbps = rateUp / 1_000_000; rx_mbps = rateDown / 1_000_000
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state: {}, topN: 5 });
+
+  // Populate _devicesNext as the stream 'data' event handler does, then commit
+  collector._devicesNext.set('AA:BB:CC:DD:EE:FF', { name: 'laptop', mac: 'AA:BB:CC:DD:EE:FF', rateUp: 1_000_000, rateDown: 2_000_000 });
+  collector._commitTick();
+
+  // tx = 1_000_000 / 1_000_000 = 1.0 Mbps; rx = 2_000_000 / 1_000_000 = 2.0 Mbps
+  assert.equal(emitted[0].data.devices[0].tx_mbps, 1);
+  assert.equal(emitted[0].data.devices[0].rx_mbps, 2);
+});
+
+test('talkers collector returns zero rate on counter reset', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state: {}, topN: 5 });
+
+  // Zero rates reflect an idle device (RouterOS sends rate-up=0/rate-down=0)
+  collector._devicesNext.set('AA:BB:CC:DD:EE:FF', { name: 'laptop', mac: 'AA:BB:CC:DD:EE:FF', rateUp: 0, rateDown: 0 });
+  collector._commitTick();
+
+  assert.equal(emitted[0].data.devices[0].tx_mbps, 0);
+  assert.equal(emitted[0].data.devices[0].rx_mbps, 0);
+});
+
+test('talkers collector prunes stale devices', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state: {}, topN: 5 });
+
+  // Tick 1: two devices
+  collector._devicesNext.set('AA:BB', { name: 'a', mac: 'AA:BB', rateUp: 8000, rateDown: 16000 });
+  collector._devicesNext.set('CC:DD', { name: 'b', mac: 'CC:DD', rateUp: 4000, rateDown: 8000 });
+  collector._commitTick();
+  assert.equal(emitted[0].data.devices.length, 2);
+
+  // Tick 2: CC:DD absent — _devicesNext.clear() after commit means it won't appear
+  collector._devicesNext.set('AA:BB', { name: 'a', mac: 'AA:BB', rateUp: 8000, rateDown: 16000 });
+  collector._commitTick();
+  // fp differs (CC:DD gone), so a new emit fires
+  const last = emitted[emitted.length - 1];
+  assert.equal(last.data.devices.length, 1);
+  assert.ok(!last.data.devices.find(d => d.mac === 'CC:DD'), 'stale device CC:DD should be pruned');
+});
+
+test('talkers stream error "unknown command" disables permanently with no retry timer', () => {
+  const emitted = [];
+  const streamHandlers = {};
+  const fakeStream = { on(ev, fn) { streamHandlers[ev] = fn; } };
+  const ros = { connected: true, on() {}, stream() { return fakeStream; } };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const state = {};
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state, topN: 5 });
+
+  collector._startStream();
+  streamHandlers.error(new Error('unknown command'));
+
+  assert.equal(collector._unavailable, true);
+  assert.equal(collector._backoffTimer, null, 'no retry timer must be scheduled');
+  assert.equal(emitted.length, 1, 'one empty payload emitted');
+  assert.deepEqual(emitted[0].data.devices, []);
+});
+
+test('talkers stream timeout auto-downgrades to poll mode', () => {
+  const streamHandlers = {};
+  const fakeStream = { on(ev, fn) { streamHandlers[ev] = fn; } };
+  const ros = { connected: true, on() {}, stream() { return fakeStream; }, write: async () => [] };
+  const io = { engine: { clientsCount: 0 }, on() {}, emit() {} };
+  const state = {};
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state, topN: 5 });
+
+  collector._startStream();
+  streamHandlers.error(new Error('request timeout'));
+
+  assert.equal(collector.streamMode, false, 'streamMode must flip to false');
+  assert.notEqual(collector._pollTimer, null, 'poll timer must be scheduled');
+  collector.stop();
+});
+
+test('talkers poll error "unknown command" disables permanently and stops scheduling', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => { throw new Error('unknown command'); },
+  };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit(ev, data) { emitted.push({ ev, data }); } };
+  const state = {};
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state, topN: 5, streamMode: false });
+
+  await collector._pollTalkersOnce();
+
+  assert.equal(collector._unavailable, true);
+  collector._scheduleTalkersNext();
+  assert.equal(collector._pollTimer, null, 'scheduling must be a no-op when unavailable');
+  assert.deepEqual(emitted[0].data.devices, []);
+});
+
+test('talkers poll timeout is transient — logs error and keeps scheduling', async () => {
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => { throw new Error('connection timed out'); },
+  };
+  const io = { engine: { clientsCount: 1 }, on() {}, emit() {} };
+  const state = {};
+  const collector = new TopTalkersCollector({ ros, io, pollMs: 3000, state, topN: 5, streamMode: false });
+
+  await collector._pollTalkersOnce();
+
+  assert.equal(collector._unavailable, false, 'transient timeout must not set _unavailable');
+  assert.ok(state.lastTalkersErr, 'error should be logged to state.lastTalkersErr');
+  collector._scheduleTalkersNext();
+  assert.notEqual(collector._pollTimer, null, 'poll timer should still be schedulable');
+  collector.stop();
+});
+
+// --- VPN Collector ---
+const VpnCollector = require('../src/collectors/vpn');
+
+test('vpn collector resolves peer name with fallback chain', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async () => [
+      { 'public-key': 'AAAA', name: 'myphone', comment: 'backup', 'allowed-address': '10.0.0.2/32', 'last-handshake': '1m30s', 'rx-bytes': '0', 'tx-bytes': '0' },
+      { 'public-key': 'BBBB', name: '', comment: 'server', 'allowed-address': '10.0.0.3/32', 'last-handshake': 'never', 'rx-bytes': '0', 'tx-bytes': '0' },
+      { 'public-key': 'CCCC', name: '', comment: '', 'allowed-address': '10.0.0.4/32', 'last-handshake': '', 'rx-bytes': '0', 'tx-bytes': '0' },
+      { 'public-key': 'DDDDEEEEFFFFGGGG1234567890', name: '', comment: '', 'allowed-address': '', 'last-handshake': '5s', 'rx-bytes': '0', 'tx-bytes': '0' },
+      { 'last-handshake': '10s', 'rx-bytes': '0', 'tx-bytes': '0' },
+    ],
+  };
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const collector = new VpnCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector._loadInitial();
+
+  const t = emitted[0].data.tunnels;
+  assert.equal(t[0].name, 'myphone');
+  assert.equal(t[1].name, 'server');
+  assert.equal(t[2].name, '10.0.0.4/32');
+  assert.equal(t[3].name, 'DDDDEEEEFFFFGGGG' + '\u2026');
+  assert.equal(t[4].name, '?');
+});
+
+test('vpn collector detects connected vs idle state', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async () => [
+      { 'public-key': 'A', 'last-handshake': '30s', 'rx-bytes': '0', 'tx-bytes': '0' },
+      { 'public-key': 'B', 'last-handshake': 'never', 'rx-bytes': '0', 'tx-bytes': '0' },
+      { 'public-key': 'C', 'last-handshake': '', 'rx-bytes': '0', 'tx-bytes': '0' },
+    ],
+  };
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const collector = new VpnCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector._loadInitial();
+
+  const t = emitted[0].data.tunnels;
+  assert.equal(t[0].state, 'connected');
+  assert.equal(t[1].state, 'idle');
+  assert.equal(t[2].state, 'idle');
+});
+
+test('vpn collector calculates rates between polls and prunes stale peers', async () => {
+  const emitted = [];
+  let loadNum = 0;
+  const responses = [
+    [
+      { 'public-key': 'A', name: 'phone', 'last-handshake': '10s', 'rx-bytes': '1000', 'tx-bytes': '2000' },
+      { 'public-key': 'B', name: 'tablet', 'last-handshake': 'never', 'rx-bytes': '500', 'tx-bytes': '500' },
+    ],
+    [
+      { 'public-key': 'A', name: 'phone', 'last-handshake': '5s', 'rx-bytes': '3000', 'tx-bytes': '5000' },
+    ],
+  ];
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async () => responses[loadNum++],
+  };
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const collector = new VpnCollector({ ros, io, pollMs: 10000, state: {} });
+
+  await collector._loadInitial();
+  const prev = collector._prev.get('A');
+  const fixedNow = Date.now();
+  prev.ts = fixedNow - 1000;
+  prev.rx = 1000;
+  prev.tx = 2000;
+  const origDateNow = Date.now;
+  Date.now = () => fixedNow;
+  try {
+    await collector._loadInitial();
+  } finally {
+    Date.now = origDateNow;
+  }
+
+  assert.equal(emitted[1].data.tunnels.length, 1);
+  assert.equal(emitted[1].data.tunnels[0].name, 'phone');
+  assert.equal(emitted[1].data.tunnels[0].rxRate, 2000);
+  assert.equal(emitted[1].data.tunnels[0].txRate, 3000);
+  assert.ok(!collector._prev.has('B'), 'stale peer should be pruned from previous counters');
+});
+
+test('vpn collector: counter stream updates last-handshake and drives live rates', async () => {
+  // Core regression: /listen stream does not reliably push rx-bytes/tx-bytes/
+  // last-handshake on RouterOS 7. The counter stream (_onCounterRecord) must
+  // merge these and emit updated tunnels when they change.
+  const emitted = [];
+  const initialPeer = { 'public-key': 'A', name: 'peer', interface: 'wg0', 'last-handshake': '30s', 'rx': '1000', 'tx': '2000', 'allowed-address': '10.0.0.2/32' };
+  const updatedPeer = { 'public-key': 'A', name: 'peer', interface: 'wg0', 'last-handshake': '5s',  'rx': '5000', 'tx': '8000', 'allowed-address': '10.0.0.2/32' };
+  const ros = {
+    connected: true, on() {},
+    stream: () => ({ stop() {}, on() { return this; } }),
+    write: async () => [initialPeer],
+  };
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const collector = new VpnCollector({ ros, io, pollMs: 10000, state: {} });
+
+  await collector._loadInitial();
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].data.tunnels[0].uptime, '30s');
+
+  // Simulate counter record arriving 2 s later
+  const origNow = Date.now;
+  Date.now = () => origNow() + 2000;
+  try {
+    collector._onCounterRecord(updatedPeer);
+    await new Promise(r => setTimeout(r, 100)); // flush 50ms emit debounce
+  } finally { Date.now = origNow; }
+
+  assert.equal(emitted.length, 2, 'counter record must emit when bytes/handshake change');
+  const t = emitted[1].data.tunnels[0];
+  assert.equal(t.uptime, '5s', 'last-handshake updated by counter record');
+  assert.equal(t.rx, 5000, 'rx-bytes updated');
+  assert.ok(t.rxRate > 0, 'rxRate positive: ' + t.rxRate);
+  assert.ok(t.txRate > 0, 'txRate positive: ' + t.txRate);
+});
+
+test('vpn collector: _prev.ts not advanced on handshake-only update; rates decay after idle >10s', async () => {
+  const emitted = [];
+  const base = 1000000;
+  const origNow = Date.now;
+  Date.now = () => base;
+  try {
+    const ros = { connected: true, on() {}, stream: (words, cb) => ({ stop() {} }), write: async () => [] };
+    const _ch = { emit(ev, d) { emitted.push({ ev, d }); } }; _ch.to = () => _ch;
+    const io = { emit(ev, d) { emitted.push({ ev, d }); }, to: () => _ch };
+    const collector = new VpnCollector({ ros, io, pollMs: 10000, state: {} });
+
+    // Seed _prev 10 s in the past, bytes at 1000/2000
+    collector._prev.set('A', { rx: 1000, tx: 2000, ts: base - 10000 });
+    collector._peers.set('A', { 'public-key': 'A', name: 'p', 'last-handshake': '3s', 'rx-bytes': '1000', 'tx-bytes': '2000' });
+
+    // Handshake-only emit: bytes unchanged — _prev.ts must NOT advance
+    collector._emit();
+    assert.equal(collector._prev.get('A').ts, base - 10000, '_prev.ts unchanged when bytes same');
+
+    // 15 s later, bytes still the same — rates must decay to zero
+    Date.now = () => base + 15000;
+    collector._emit();
+    const idle = emitted[emitted.length - 1].d.tunnels[0];
+    assert.equal(idle.rxRate, 0, 'rxRate decays to 0 after idle >10s');
+    assert.equal(idle.txRate, 0, 'txRate decays to 0 after idle >10s');
+  } finally { Date.now = origNow; }
+});
+
+// --- Wireless Collector ---
+const WirelessCollector = require('../src/collectors/wireless');
+
+test('wireless collector detects band from RouterOS band field', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({
+    ros, io, pollMs: 5000, state: {},
+    dhcpLeases: { getNameByMAC: () => null },
+    arp: { getByMAC: () => null },
+  });
+  collector._onBatch('wifi', [
+    { 'mac-address': 'AA:BB', interface: 'wifi1', band: '5ghz-n/ac/ax', signal: '-50' },
+    { 'mac-address': 'CC:DD', interface: 'wifi3', band: '6ghz-ax',       signal: '-60' },
+    { 'mac-address': 'EE:FF', interface: 'wlan0', band: '2ghz-b/g/n',    signal: '-70' },
+    { 'mac-address': '11:22', interface: 'wlan0', band: '5ghz-ax',       signal: '-55' },
+  ]);
+
+  const clients = emitted[0].data.clients;
+  const byMac = Object.fromEntries(clients.map(c => [c.mac, c]));
+  assert.equal(byMac['AA:BB'].band, '5GHz');
+  assert.equal(byMac['CC:DD'].band, '6GHz');
+  assert.equal(byMac['EE:FF'].band, '2.4GHz');
+  assert.equal(byMac['11:22'].band, '5GHz');
+});
+
+test('wireless collector sorts clients by signal strength descending', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({
+    ros, io, pollMs: 5000, state: {},
+    dhcpLeases: { getNameByMAC: () => null },
+    arp: { getByMAC: () => null },
+  });
+  collector._onBatch('wifi', [
+    { 'mac-address': 'AA:BB', signal: '-70', interface: 'wifi1' },
+    { 'mac-address': 'CC:DD', signal: '-40', interface: 'wifi1' },
+    { 'mac-address': 'EE:FF', signal: '-55', interface: 'wifi1' },
+  ]);
+
+  const macs = emitted[0].data.clients.map(c => c.mac);
+  assert.deepEqual(macs, ['CC:DD', 'EE:FF', 'AA:BB']);
+});
+
+test('wireless collector enriches payloads with DHCP names, ARP IPs, and holds absent clients for ABSENCE_THRESHOLD ticks', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({
+    ros, io, pollMs: 5000, state: {},
+    dhcpLeases: { getNameByMAC: (mac) => mac === 'AA:BB' ? { name: 'Laptop' } : null },
+    arp: { getByMAC: (mac) => mac === 'AA:BB' ? { ip: '192.168.1.20' } : null },
+  });
+  const client = { 'mac-address': 'AA:BB', signal: '-55', interface: 'wifi1', 'tx-rate': 'HE-MCS 11 80MHz', ssid: 'Office' };
+
+  collector._onBatch('wifi', [client]);        // batch 1: client present — emits
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].data.clients[0].name, 'Laptop');
+  assert.equal(emitted[0].data.clients[0].ip, '192.168.1.20');
+  assert.equal(emitted[0].data.clients[0].ssid, 'Office');
+  assert.equal(emitted[0].data.mode, 'wifi');
+
+  // Per-MAC absence guard: client must be absent for ABSENCE_THRESHOLD (3)
+  // consecutive batches before being removed from the emitted list.
+  collector._onBatch('wifi', []);   // batch 2: absent tick 1 — held (absentTicks=1)
+  assert.equal(emitted.length, 1, 'absent batch 1 held');
+  assert.equal(collector._absentTicks.get('AA:BB'), 1);
+
+  collector._onBatch('wifi', []);   // batch 3: absent tick 2 — held (absentTicks=2)
+  assert.equal(emitted.length, 1, 'absent batch 2 held');
+
+  collector._onBatch('wifi', []);   // batch 4: absent tick 3 — authoritative removal, emits []
+  assert.equal(emitted.length, 2, 'removed after 3 absent batches');
+  assert.deepEqual(emitted[1].data.clients, []);
+  assert.equal(emitted[1].data.mode, 'wifi');
+  assert.ok(!collector._knownClients.has('AA:BB'), 'client removed from knownClients');
+});
+
+test('wireless collector holds partial result during wifi-qcom re-association (per-MAC absence guard)', () => {
+  // Simulates HAPax2 wifi-qcom behaviour: physical radios briefly return only
+  // the virtual-AP client during re-association. The mightBePartial guard
+  // fires when the API returns > 0 but < 50% of known clients (and >= 3 known).
+  // On a partial batch, absence aging is SKIPPED entirely — _absentTicks stays
+  // empty and all known clients are preserved indefinitely until a non-partial
+  // result arrives.
+  const emitted = [];
+  const fullList = [
+    { 'mac-address': 'AA:BB', signal: '-55', interface: 'wifi1' },
+    { 'mac-address': 'CC:DD', signal: '-65', interface: 'wifi2' },
+    { 'mac-address': 'EE:FF', signal: '-70', interface: 'wifi3-virt' },
+  ];
+  const partial = [{ 'mac-address': 'EE:FF', signal: '-70', interface: 'wifi3-virt' }];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const state = {};
+  const collector = new WirelessCollector({ ros, io, pollMs: 5000, state, dhcpLeases: null, arp: null });
+
+  collector._onBatch('wifi', fullList);   // batch 1: 3 clients (full) — emits
+  assert.equal(emitted[0].data.clients.length, 3, 'all 3 clients on batch 1');
+
+  collector._onBatch('wifi', partial);    // batch 2: partial (1/3 < 50%) — mightBePartial=true, aging SKIPPED
+  assert.equal(emitted.length, 1, 'no new emit on partial batch (clients unchanged)');
+  assert.equal(collector._absentTicks.size, 0, 'absence aging skipped on partial batch');
+  assert.ok(collector._knownClients.has('AA:BB'), 'AA:BB still held during partial');
+  assert.ok(collector._knownClients.has('CC:DD'), 'CC:DD still held during partial');
+
+  collector._onBatch('wifi', partial);    // batch 3: partial — aging still skipped
+  assert.equal(emitted.length, 1, 'still no extra emit on second partial batch');
+  assert.equal(collector._absentTicks.size, 0, 'still no absence ticks');
+
+  assert.ok(state.lastWirelessTs > 0, 'lastWirelessTs updated during hold');
+});
+
+test('wireless collector: client that reappears before eviction resets its absence counter', () => {
+  // Ensures that a client which briefly disappears then returns is not evicted.
+  const emitted = [];
+  const seq = [
+    [{ 'mac-address': 'AA:BB', signal: '-55', interface: 'wifi1' }], // batch 1: present
+    [],                                                                // batch 2: absent (1)
+    [{ 'mac-address': 'AA:BB', signal: '-55', interface: 'wifi1' }], // batch 3: returns — reset
+    [],                                                                // batch 4: absent (1) again — held
+    [],                                                                // batch 5: absent (2) — held
+    [],                                                                // batch 6: absent (3) — evicted
+  ];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({ ros, io, pollMs: 5000, state: {}, dhcpLeases: null, arp: null });
+
+  collector._onBatch('wifi', seq[0]);   // batch 1: present
+  assert.equal(collector._absentTicks.has('AA:BB'), false, 'no absent entry when present');
+
+  collector._onBatch('wifi', seq[1]);   // batch 2: absent (1)
+  assert.equal(collector._absentTicks.get('AA:BB'), 1);
+  assert.ok(collector._knownClients.has('AA:BB'), 'still in knownClients at absent=1');
+
+  collector._onBatch('wifi', seq[2]);   // batch 3: returns — counter reset
+  assert.equal(collector._absentTicks.has('AA:BB'), false, 'absent counter cleared on return');
+  assert.ok(collector._knownClients.has('AA:BB'), 'still in knownClients after return');
+
+  collector._onBatch('wifi', seq[3]);   // batch 4: absent (1) fresh
+  assert.equal(collector._absentTicks.get('AA:BB'), 1, 'fresh absent counter');
+
+  collector._onBatch('wifi', seq[4]);   // batch 5: absent (2)
+  assert.ok(collector._knownClients.has('AA:BB'), 'still held at absent=2');
+
+  collector._onBatch('wifi', seq[5]);   // batch 6: absent (3) — evicted
+  assert.ok(!collector._knownClients.has('AA:BB'), 'evicted at absent=3');
+  const lastEmit = emitted[emitted.length - 1];
+  assert.deepEqual(lastEmit.data.clients, [], 'empty clients emitted on eviction');
+});
+
+test('wireless collector merges CAPsMAN clients when _capsmanAvailable is true', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({ ros, io, pollMs: 5000, state: {}, dhcpLeases: null, arp: null });
+  collector._capsmanAvailable = true;
+
+  collector._onBatch('capsman', [{ 'mac-address': 'CA:PM:AN:01:02:03', 'rx-signal': '-62', interface: 'ap1-2g', 'tx-rate-set': '54Mbps', uptime: '30m' }]);
+
+  assert.equal(emitted.length, 1, 'one emit');
+  assert.equal(emitted[0].ev, 'wireless:update');
+  const clients = emitted[0].data.clients;
+  assert.equal(clients.length, 1, 'one CAPsMAN client');
+  assert.equal(clients[0].mac, 'CA:PM:AN:01:02:03');
+  assert.equal(clients[0].signal, -62);
+  assert.equal(clients[0].iface, 'ap1-2g');
+  assert.equal(clients[0].band, '2.4GHz', 'band inferred from -2g suffix');
+  assert.equal(clients[0].source, 'capsman');
+  assert.equal(emitted[0].data.capsmanAvailable, true);
+});
+
+test('wireless collector band inference from CAPsMAN interface name suffixes', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({ ros, io, pollMs: 5000, state: {}, dhcpLeases: null, arp: null });
+  collector._capsmanAvailable = true;
+
+  collector._onBatch('capsman', [
+    { 'mac-address': 'AA:00:00:00:00:01', 'rx-signal': '-50', interface: 'ap-2g',  uptime: '1m' },
+    { 'mac-address': 'AA:00:00:00:00:02', 'rx-signal': '-50', interface: 'ap-5g',  uptime: '1m' },
+    { 'mac-address': 'AA:00:00:00:00:03', 'rx-signal': '-50', interface: 'ap-6g',  uptime: '1m' },
+    { 'mac-address': 'AA:00:00:00:00:04', 'rx-signal': '-50', interface: 'ap-lan', uptime: '1m' },
+  ]);
+
+  const byMac = {};
+  emitted[0].data.clients.forEach(function(c){ byMac[c.mac] = c; });
+  assert.equal(byMac['AA:00:00:00:00:01'].band, '2.4GHz');
+  assert.equal(byMac['AA:00:00:00:00:02'].band, '5GHz');
+  assert.equal(byMac['AA:00:00:00:00:03'].band, '6GHz');
+  assert.equal(byMac['AA:00:00:00:00:04'].band, '', 'no band for unrecognised suffix');
+});
+
+test('wireless collector does not duplicate client when MAC appears in both local wireless and CAPsMAN', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({ ros, io, pollMs: 5000, state: {}, dhcpLeases: null, arp: null });
+  collector.mode = 'wifi';
+  collector._lastCapsmanBatch = [{ 'mac-address': 'DD:DD:DD:DD:DD:DD', 'rx-signal': '-40', interface: 'ap-5g', uptime: '1m', _capsman: true }];
+  collector._onBatch('wifi', [{ 'mac-address': 'DD:DD:DD:DD:DD:DD', signal: '-40', interface: 'wlan1', band: '5GHz' }]);
+
+  const clients = emitted[0].data.clients;
+  assert.equal(clients.length, 1, 'MAC deduplicated — local wireless wins');
+  assert.equal(clients[0].source, undefined, 'local wireless client has no capsman source tag');
+});
+
+test('wireless collector filters out Ethernet interface rows with no wireless-specific fields', () => {
+  const emitted = [];
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new WirelessCollector({ ros, io, pollMs: 5000, state: {}, dhcpLeases: null, arp: null });
+  collector.mode = 'wireless';
+  collector._onBatch('wireless', [
+    { 'mac-address': 'AA:BB:CC:DD:EE:01', name: 'ether1', type: 'ether' },
+    { 'mac-address': 'AA:BB:CC:DD:EE:02', interface: 'wlan1', 'signal-strength': '-55', ssid: 'MyNet' },
+  ]);
+  assert.equal(emitted.length, 1, 'one emit');
+  assert.equal(emitted[0].data.clients.length, 1, 'Ethernet row filtered out');
+  assert.equal(emitted[0].data.clients[0].mac, 'AA:BB:CC:DD:EE:02', 'only real wireless client kept');
+});
+
+// --- Logs Collector ---
+const LogsCollector = require('../src/collectors/logs');
+
+test('logs collector emits severity-classified entries from stream callbacks and drops empty messages', () => {
+  const emitted = [];
+  let streamHandler;
+  const ros = {
+    connected: true,
+    on() {},
+    stream(words, cb) {
+      streamHandler = cb;
+      return { stop() {} };
+    },
+  };
+  const state = {};
+  // Logs collector emits via io.to('page-logs').to('dash-card-logs').emit(...)
+  const io = {
+    to(room) {
+      const chain = { to() { return chain; }, emit(ev, data) { emitted.push({ ev, data }); } };
+      return chain;
+    },
+  };
+  const collector = new LogsCollector({ ros, io, state });
+  collector.start();
+
+  streamHandler(null, { message: 'test log', topics: 'system,error', time: '12:00:00' });
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].ev, 'logs:new');
+  assert.equal(emitted[0].data.severity, 'error');
+  assert.equal(emitted[0].data.message, 'test log');
+  assert.equal(emitted[0].data.time, '12:00:00');
+  assert.equal(state.lastLogsErr, null);
+
+  streamHandler(null, { topics: 'system' });
+  assert.equal(emitted.length, 1);
+  streamHandler(null, null);
+  assert.equal(emitted.length, 1);
+});
+
+test('logs collector _loadInitial() seeds ring buffer from /log/print response', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async (cmd) => {
+      if (cmd === '/log/print') return [
+        { time: '12:00:00', topics: 'system,info',    message: 'router started' },
+        { time: '12:00:01', topics: 'firewall,error', message: 'packet dropped' },
+        { time: '12:00:02', topics: '',               message: '' },
+      ];
+      return [];
+    },
+    stream() { return { stop() {} }; },
+  };
+  const io = {
+    engine: { clientsCount: 0 },
+    to() { const chain = { to() { return chain; }, emit(ev, d) { emitted.push({ ev, d }); } }; return chain; },
+  };
+  const state = {};
+  const collector = new LogsCollector({ ros, io, state });
+  await collector._loadInitial();
+  const history = collector.getHistory();
+  assert.equal(history.length, 2, 'empty-message row skipped');
+  assert.equal(history[0].message, 'router started');
+  assert.equal(history[0].severity, 'info');
+  assert.equal(history[1].message, 'packet dropped');
+  assert.equal(history[1].severity, 'error');
+  assert.equal(emitted.length, 0, 'no emit when clientsCount is 0');
+});
+
+// --- DHCP Leases Collector ---
+const DhcpLeasesCollector = require('../src/collectors/dhcpLeases');
+
+test('dhcp leases collector resolves name with comment > hostname > empty fallback', async () => {
+  let streamHandler;
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { address: '192.168.1.10', 'mac-address': 'AA:BB', comment: '  MyLaptop  ', 'host-name': 'generic-host' },
+      { address: '192.168.1.11', 'mac-address': 'CC:DD', comment: '', 'host-name': 'phone' },
+    ],
+    stream(words, cb) {
+      streamHandler = cb;
+      return { stop() {} };
+    },
+  };
+  const collector = new DhcpLeasesCollector({ ros, io: { emit() {} }, pollMs: 15000, state: {} });
+
+  await collector.start();
+  streamHandler(null, { address: '192.168.1.12', 'mac-address': 'EE:FF', comment: '   ', 'host-name': '  ' });
+
+  assert.equal(collector.getNameByIP('192.168.1.10').name, 'MyLaptop');
+  assert.equal(collector.getNameByIP('192.168.1.11').name, 'phone');
+  assert.equal(collector.getNameByIP('192.168.1.12').name, '');
+});
+
+test('dhcp leases collector filters active leases after initial load and streamed updates', async () => {
+  let streamHandler;
+  const ros = {
+    connected: true,
+    on() {},
+    write: async () => [
+      { address: '192.168.1.1', 'mac-address': 'A1', status: 'bound' },
+      { address: '192.168.1.2', 'mac-address': 'A2', status: 'offered' },
+    ],
+    stream(words, cb) {
+      streamHandler = cb;
+      return { stop() {} };
+    },
+  };
+  const collector = new DhcpLeasesCollector({ ros, io: { emit() {} }, pollMs: 15000, state: {} });
+  await collector.start();
+  streamHandler(null, { address: '192.168.1.3', 'mac-address': 'A3', status: '' });
+  streamHandler(null, { address: '192.168.1.4', 'mac-address': 'A4', status: 'expired' });
+
+  const active = collector.getActiveLeaseIPs();
+  assert.ok(active.includes('192.168.1.1'));
+  assert.ok(active.includes('192.168.1.2'));
+  assert.ok(active.includes('192.168.1.3'));
+  assert.ok(!active.includes('192.168.1.4'));
+});
+
+// --- Interface Status Collector ---
+const InterfaceStatusCollector = require('../src/collectors/interfaceStatus');
+
+test('interface status collector normalizes booleans and computes Mbps', () => {
+  // The collector no longer uses _loadInitial(). Data flows from three persistent
+  // streams into _ifaces, _addrs, and _streamRates maps; _buildAndEmit() reads them.
+  const emitted = [];
+  const ros = { connected: true, on() {}, stream: () => ({ stop() {} }) };
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const collector = new InterfaceStatusCollector({ ros, io, pollMs: 5000, state: {} });
+
+  // Populate as the metadata and monitor-traffic streams would
+  collector._ifaces.set('ether1', { name: 'ether1', type: 'ether', running: 'true', disabled: 'false' });
+  collector._ifaces.set('ether2', { name: 'ether2', type: 'ether', running: true,   disabled: false   });
+  collector._addrs.set('ether1', ['192.168.1.1/24', '10.0.0.1/24']);
+  // _streamRates holds already-parsed Mbps values (computed by the monitor stream)
+  collector._streamRates.set('ether1', { rxMbps: 15, txMbps: 8.5 });
+  collector._streamRates.set('ether2', { rxMbps: 0,  txMbps: 0   });
+
+  collector._buildAndEmit();
+
+  const ifaces = emitted[0].data.interfaces;
+  assert.equal(ifaces[0].running, true);
+  assert.equal(ifaces[0].disabled, false);
+  assert.equal(ifaces[0].rxMbps, 15);
+  assert.equal(ifaces[0].txMbps, 8.5);
+  assert.deepEqual(ifaces[0].ips, ['192.168.1.1/24', '10.0.0.1/24']);
+  assert.equal(ifaces[1].running, true);
+  assert.equal(ifaces[1].rxMbps, 0);
+});
+
+test('interface status collector clamps malformed throughput fields to zero', () => {
+  // The monitor stream's parseBps('bad-data') and parseBps('') both clamp to 0.
+  // When no _streamRates entry exists the default {rxMbps:0,txMbps:0} applies.
+  const emitted = [];
+  const ros = { connected: true, on() {}, stream: () => ({ stop() {} }) };
+  const _chain = { emit(ev, data) { emitted.push({ ev, data }); } }; _chain.to = () => _chain;
+  const io = { engine: { clientsCount: 1 }, emit(ev, data) { emitted.push({ ev, data }); }, to: () => _chain };
+  const collector = new InterfaceStatusCollector({ ros, io, pollMs: 5000, state: {} });
+
+  collector._ifaces.set('ether1', { name: 'ether1', running: 'true', disabled: 'false' });
+  // No _streamRates entry → defaults to { rxMbps: 0, txMbps: 0 }
+
+  collector._buildAndEmit();
+
+  const iface = emitted[0].data.interfaces[0];
+  assert.equal(iface.rxMbps, 0);
+  assert.equal(iface.txMbps, 0);
+});
+
+// --- ARP Collector ---
+const ArpCollector = require('../src/collectors/arp');
+
+test('arp collector builds bidirectional lookup maps and skips incomplete entries', async () => {
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async () => [
+      { address: '192.168.1.10', 'mac-address': 'AA:BB:CC:DD:EE:FF', interface: 'bridge' },
+      { address: '192.168.1.11' },
+      { 'mac-address': 'CC:DD:EE:FF:00:11' },
+      { address: '192.168.1.12', 'mac-address': '11:22:33:44:55:66' },
+    ],
+  };
+  const collector = new ArpCollector({ ros, pollMs: 30000, state: {} });
+  await collector._loadInitial();
+
+  const byIp = collector.getByIP('192.168.1.10');
+  assert.equal(byIp.mac, 'AA:BB:CC:DD:EE:FF');
+  assert.equal(byIp.iface, 'bridge');
+
+  const byMac = collector.getByMAC('AA:BB:CC:DD:EE:FF');
+  assert.equal(byMac.ip, '192.168.1.10');
+
+  assert.equal(collector.getByIP('192.168.1.11'), null);
+  assert.equal(collector.getByMAC('CC:DD:EE:FF:00:11'), null);
+  assert.equal(collector.getByIP('192.168.1.12').mac, '11:22:33:44:55:66');
+});
+
+test('arp collector replaces stale snapshot entries on each poll', async () => {
+  let loadNum = 0;
+  const ros = {
+    connected: true,
+    on() {},
+    stream: (words, cb) => ({ stop() {} }),
+    write: async () => loadNum++ === 0
+      ? [{ address: '192.168.1.10', 'mac-address': 'AA:BB', interface: 'bridge' }]
+      : [{ address: '192.168.1.11', 'mac-address': 'CC:DD', interface: 'bridge' }],
+  };
+  const collector = new ArpCollector({ ros, pollMs: 30000, state: {} });
+
+  await collector._loadInitial();
+  await collector._loadInitial();
+
+  assert.equal(collector.getByIP('192.168.1.10'), null);
+  assert.equal(collector.getByMAC('AA:BB'), null);
+  assert.equal(collector.getByIP('192.168.1.11').mac, 'CC:DD');
+});
+
+// --- DHCP Networks Collector ---
+const DhcpNetworksCollector = require('../src/collectors/dhcpNetworks');
+
+test('dhcp networks collector counts leases per CIDR and extracts WAN IP', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async (cmd) => {
+      if (cmd.includes('network')) return [
+        { address: '192.168.1.0/24', gateway: '192.168.1.1', 'dns-server': '1.1.1.1' },
+        { address: '10.0.0.0/24', gateway: '10.0.0.1' },
+      ];
+      if (cmd.includes('address')) return [
+        { interface: 'WAN1', address: '203.0.113.5/30' },
+        { interface: 'bridge', address: '192.168.1.1/24' },
+      ];
+      return [];
+    },
+  };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const leases = {
+    getActiveLeaseIPs: () => ['192.168.1.10', '192.168.1.11', '10.0.0.5'], getAllLeaseIPs: () => ['192.168.1.10', '192.168.1.11', '10.0.0.5'],
+  };
+  const collector = new DhcpNetworksCollector({ ros, io, pollMs: 15000, dhcpLeases: leases, state: {}, wanIface: 'WAN1' });
+  await collector._fetchOnce();
+
+  const d = emitted[0].data;
+  assert.deepEqual(d.lanCidrs, ['192.168.1.0/24', '10.0.0.0/24']);
+  assert.equal(d.wanIp, '203.0.113.5/30');
+  assert.equal(d.networks[0].leaseCount, 2);
+  assert.equal(d.networks[1].leaseCount, 1);
+});
+
+test('dhcp networks collector handles one query failing gracefully', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async (cmd) => {
+      if (cmd.includes('network')) throw new Error('timeout');
+      if (cmd.includes('address')) return [{ interface: 'WAN1', address: '1.2.3.4/30' }];
+      return [];
+    },
+  };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new DhcpNetworksCollector({ ros, io, pollMs: 15000, dhcpLeases: { getActiveLeaseIPs: () => [], getAllLeaseIPs: () => [] }, state: {}, wanIface: 'WAN1' });
+  await collector._fetchOnce();
+
+  assert.equal(emitted[0].data.networks.length, 0);
+  assert.equal(emitted[0].data.wanIp, '1.2.3.4/30');
+});
+
+test('dhcp networks collector clears WAN IP when the configured WAN interface is absent', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true,
+    on() {},
+    write: async (cmd) => {
+      if (cmd.includes('network')) return [{ address: '192.168.1.0/24', gateway: '192.168.1.1' }];
+      if (cmd.includes('address')) return [{ interface: 'bridge', address: '192.168.1.1/24' }];
+      return [];
+    },
+  };
+  const state = { lastWanIp: '203.0.113.5/30' };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const collector = new DhcpNetworksCollector({ ros, io, pollMs: 15000, dhcpLeases: { getActiveLeaseIPs: () => [], getAllLeaseIPs: () => [] }, state, wanIface: 'WAN1' });
+  await collector._fetchOnce();
+
+  assert.equal(emitted[0].data.wanIp, '');
+  assert.equal(state.lastWanIp, '');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// --- Routing Collector ---
+// ═══════════════════════════════════════════════════════════════════════════
+const RoutingCollector = require('../src/collectors/routing');
+function makeRoutingRos({ printRows = [], sessionRows = [], peerCfgRows = [] } = {}) {
+  return {
+    connected: true,
+    on() {},
+    write: async (cmd) => {
+      if (cmd.includes('/routing/bgp/session')) return sessionRows;
+      if (cmd.includes('/routing/bgp/peer'))    return peerCfgRows;
+      if (cmd.includes('/ip/route'))            return printRows;
+      return [];
+    },
+    stream: (words, cb) => ({ stop() {} }),
+  };
+}
+
+// ── start() happy path ───────────────────────────────────────────────────────
+
+test('routing collector start() emits correct payload with routes and BGP sessions', async () => {
+  const emitted = [];
+  // Routing collector emits via io.to('page-routing').emit(...); resume() loads data
+  const io = { to(room) { return { emit(ev, d) { emitted.push({ ev, data: d }); } }; } };
+  const state = {};
+  const ros = makeRoutingRos({
+    printRows: [
+      { '.id': '*1', 'dst-address': '0.0.0.0/0',     gateway: '10.0.0.1', distance: '1',  '.flags': 'AS' },
+      { '.id': '*2', 'dst-address': '192.168.1.0/24', gateway: 'bridge',   distance: '0',  '.flags': 'AC' },
+    ],
+    sessionRows: [{
+      name: 'peer1', 'remote.address': '10.0.0.1', 'remote.as': '65001',
+      state: 'established', uptime: '1h', 'prefix-count': '100',
+      'updates-sent': '10', 'updates-received': '20',
+    }],
+    peerCfgRows: [{ 'remote.address': '10.0.0.1', comment: 'Transit A' }],
+  });
+
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state });
+  await collector.resume();
+
+  const d = emitted[emitted.length - 1].data;
+  assert.equal(d.peers.length, 1);
+  assert.equal(d.peers[0].state, 'established');
+  assert.equal(d.peers[0].prefixes, 100);
+  assert.equal(d.peers[0].description, 'Transit A');
+  assert.equal(d.routes.length, 1);
+  assert.equal(d.routes[0].dst, '0.0.0.0/0');
+  assert.equal(d.routes[0].type, 'static');
+  assert.equal(d.routeCounts.total, 2);
+  assert.equal(d.routeCounts.static, 1);
+  assert.equal(d.routeCounts.connect, 1);
+  assert.equal(d.summary.established, 1);
+  assert.equal(d.pollMs, 0, 'pollMs must be 0 for streamed collector');
+  assert.ok(state.lastRoutingTs > 0);
+  assert.equal(state.lastRoutingErr, null);
+});
+
+// ── _applySessionDelta / _buildPeers ─────────────────────────────────────────
+
+test('routing collector BGP session state change triggers emit and is reflected in peers', async () => {
+  const emitted = [];
+  let bgpCb;
+  const ros = {
+    connected: true, on() {},
+    write: async () => [],
+    stream: (words, cb) => {
+      if (words[0] && words[0].includes('bgp')) bgpCb = cb;
+      return { stop() {} };
+    },
+  };
+  const io = { to(room) { return { emit(ev, d) { emitted.push({ ev, data: d }); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+  const countBefore = emitted.length;
+
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established', 'prefix-count': '50' });
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.ok(emitted.length > countBefore, 'state change triggers emit');
+  const d = emitted[emitted.length - 1].data;
+  assert.equal(d.peers[0].state, 'established');
+  assert.equal(d.peers[0].prefixes, 50);
+});
+
+test('routing collector BGP keepalive-only update is suppressed by fingerprint', async () => {
+  const emitted = [];
+  let bgpCb;
+  const ros = {
+    connected: true, on() {},
+    write: async () => [],
+    stream: (words, cb) => {
+      if (words[0] && words[0].includes('bgp')) bgpCb = cb;
+      return { stop() {} };
+    },
+  };
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+
+  // First event — sets the fingerprint baseline
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', state: 'established', 'prefix-count': '50', uptime: '1h' });
+  await new Promise(r => setTimeout(r, 10));
+  const countAfterFirst = emitted.length;
+
+  // Second event — only uptime changed (keepalive), state/prefixes identical
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', state: 'established', 'prefix-count': '50', uptime: '1h10m' });
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.equal(emitted.length, countAfterFirst, 'keepalive-only update must be suppressed');
+});
+
+test('routing collector BGP prefix count change is not suppressed', async () => {
+  const emitted = [];
+  let bgpCb;
+  const ros = {
+    connected: true, on() {},
+    write: async () => [],
+    stream: (words, cb) => {
+      if (words[0] && words[0].includes('bgp')) bgpCb = cb;
+      return { stop() {} };
+    },
+  };
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', state: 'established', 'prefix-count': '50', uptime: '1h' });
+  await new Promise(r => setTimeout(r, 10));
+  const countAfterFirst = emitted.length;
+
+  // Prefix count changes — must emit
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', state: 'established', 'prefix-count': '75', uptime: '1h10m' });
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.ok(emitted.length > countAfterFirst, 'prefix count change must trigger emit');
+  assert.equal(emitted[emitted.length - 1].peers[0].prefixes, 75);
+});
+
+test('routing collector BGP peer removed via .dead=true clears session', async () => {
+  const emitted = [];
+  let bgpCb;
+  const ros = {
+    connected: true, on() {},
+    write: async () => [],
+    stream: (words, cb) => {
+      if (words[0] && words[0].includes('bgp')) bgpCb = cb;
+      return { stop() {} };
+    },
+  };
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', state: 'established', 'prefix-count': '50' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(collector._sessions.size, 1);
+
+  bgpCb(null, { name: 'p1', 'remote.address': '10.0.0.1', '.dead': 'true' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(collector._sessions.size, 0, 'session removed on .dead=true');
+});
+
+// ── Route stream delta ────────────────────────────────────────────────────────
+
+test('routing collector route stream delta adds new route', async () => {
+  const emitted = [];
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io, pollMs: 10000, state: {} });
+  await collector._loadRoutes();
+  collector._applyRouteDelta({ '.id': '*5', 'dst-address': '10.0.0.0/8', gateway: '1.2.3.1', distance: '1', '.flags': 'AS' });
+  collector._emit(null);
+  assert.equal(emitted[0].routes.length, 1);
+  assert.equal(emitted[0].routes[0].dst, '10.0.0.0/8');
+});
+
+test('routing collector route stream delta deletes route via .dead=true', async () => {
+  const emitted = [];
+  const ros = makeRoutingRos({
+    printRows: [
+      { '.id': '*1', 'dst-address': '0.0.0.0/0',  gateway: '1.2.3.1', distance: '1', '.flags': 'AS' },
+      { '.id': '*2', 'dst-address': '10.0.0.0/8', gateway: '1.2.3.1', distance: '1', '.flags': 'AS' },
+    ],
+  });
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector._loadRoutes();
+  collector._applyRouteDelta({ '.id': '*1', '.dead': 'true' });
+  collector._emit(null);
+  assert.equal(collector._routes.size, 1);
+  assert.equal(emitted[0].routes[0].dst, '10.0.0.0/8');
+});
+
+test('routing collector route stream partial row merges with stored raw', async () => {
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io: { emit() {} }, pollMs: 10000, state: {} });
+  collector._routes.set('*1', collector._mapRoute({ '.id': '*1', 'dst-address': '0.0.0.0/0', gateway: '1.2.3.1', distance: '1', '.flags': 'AS', comment: 'orig' }));
+  collector._applyRouteDelta({ '.id': '*1', distance: '5' });
+  const r = collector._routes.get('*1');
+  assert.equal(r.distance, 5);
+  assert.equal(r.gateway, '1.2.3.1');
+  assert.equal(r.comment, 'orig');
+});
+
+// ── _emit(null) reuses last peers ─────────────────────────────────────────────
+
+test('routing collector _emit(null) reuses last known peers from lastPayload', async () => {
+  const emitted = [];
+  const ros = makeRoutingRos({
+    sessionRows: [{ name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established', 'prefix-count': '50' }],
+  });
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+
+  // Route stream event fires — reuses BGP peers from lastPayload
+  collector._applyRouteDelta({ '.id': '*1', 'dst-address': '1.0.0.0/8', gateway: '10.0.0.1', distance: '1', '.flags': 'AS' });
+  collector._emit(null);
+
+  assert.equal(emitted[emitted.length - 1].peers.length, 1, 'last known peers reused');
+});
+
+test('routing collector _emit(null) before any peers returns empty array', async () => {
+  const emitted = [];
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io, pollMs: 10000, state: {} });
+  collector._emit(null);
+  assert.deepEqual(emitted[0].peers, []);
+});
+
+// ── Flag inference / type classification ──────────────────────────────────────
+
+test('routing collector keeps active routes with no .flags via IP-gateway inference', async () => {
+  const emitted = [];
+  const ros = makeRoutingRos({
+    printRows: [
+      { '.id': '*1', 'dst-address': '0.0.0.0/0',      gateway: '192.168.88.1', distance: '1' },
+      { '.id': '*2', 'dst-address': '172.16.0.0/12',   gateway: '10.0.0.1',    distance: '1', '.flags': 'Xs' },
+      { '.id': '*3', 'dst-address': '192.168.88.0/24', gateway: 'bridge',       distance: '0' },
+    ],
+  });
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector._loadRoutes();
+  collector._emit(null);
+
+  const dsts = emitted[0].routes.map(r => r.dst);
+  assert.ok(dsts.includes('0.0.0.0/0'),     'IP-gateway route kept');
+  assert.ok(dsts.includes('172.16.0.0/12'), 'disabled route kept');
+  assert.ok(!dsts.includes('192.168.88.0/24'), 'interface-name gateway excluded');
+});
+
+test('routing collector excludes interface-name-gateway routes consistently across ticks', async () => {
+  const emitted = [];
+  let tick = 0;
+  const ros = {
+    connected: true, on() {},
+    write: async (cmd) => {
+      if (!cmd.includes('/ip/route')) return [];
+      return tick++ === 0
+        ? [{ '.id': '*1', 'dst-address': '192.168.1.0/24', gateway: 'bridge', distance: '0' }]
+        : [{ '.id': '*1', 'dst-address': '192.168.1.0/24', gateway: 'bridge', distance: '0', '.flags': 'AC' }];
+    },
+    stream: (w, cb) => ({ stop() {} }),
+  };
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector._loadRoutes(); collector._emit(null);
+  await collector._loadRoutes(); collector._emit(null);
+  assert.equal(emitted[0].routes.length, 0, 'tick 1 (no .flags): interface route excluded');
+  assert.equal(emitted[1].routes.length, 0, 'tick 2 (.flags=AC): interface route excluded');
+});
+
+// ── Route counts ──────────────────────────────────────────────────────────────
+
+test('routing collector counts all route protocol types correctly', async () => {
+  const emitted = [];
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io, pollMs: 10000, state: {} });
+  [
+    { '.id': '*1', 'dst-address': '0.0.0.0/0',     gateway: '1.2.3.1', distance: '1',   '.flags': 'AS'  },
+    { '.id': '*2', 'dst-address': '10.0.0.0/8',    gateway: '1.2.3.1', distance: '20',  '.flags': 'Ab'  },
+    { '.id': '*3', 'dst-address': '172.16.0.0/12',  gateway: '1.2.3.1', distance: '20',  '.flags': 'Ab'  },
+    { '.id': '*4', 'dst-address': '192.168.0.0/24', gateway: 'bridge',  distance: '0',   '.flags': 'AC'  },
+    { '.id': '*5', 'dst-address': '192.168.2.0/24', gateway: '10.1.0.1', distance: '110', '.flags': 'Ao' },
+  ].forEach(r => collector._routes.set(r['.id'], collector._mapRoute(r)));
+  collector._emit(null);
+
+  const c = emitted[0].routeCounts;
+  assert.equal(c.total,   5);
+  assert.equal(c.static,  1);
+  assert.equal(c.bgp,     2);
+  assert.equal(c.connect, 1);
+  assert.equal(c.ospf,    1);
+});
+
+// ── Empty / malformed data ────────────────────────────────────────────────────
+
+test('routing collector emits empty payload without crash when router has no data', async () => {
+  const emitted = [];
+  const state = {};
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io, pollMs: 10000, state });
+  await collector.resume();
+  const d = emitted[emitted.length - 1];
+  assert.deepEqual(d.peers, []);
+  assert.deepEqual(d.routes, []);
+  assert.equal(d.routeCounts.total, 0);
+  assert.ok(state.lastRoutingTs > 0);
+  assert.equal(state.lastRoutingErr, null);
+});
+
+test('routing collector malformed numeric fields clamped to 0', async () => {
+  const emitted = [];
+  const ros = makeRoutingRos({
+    printRows:   [{ '.id': '*1', 'dst-address': '1.2.3.0/24', gateway: '1.2.3.1', distance: 'bad', '.flags': 'AS' }],
+    sessionRows: [{ name: 'bad', 'remote.address': '10.0.0.1', 'remote.as': 'notanumber', state: 'established', 'prefix-count': 'bad', 'updates-sent': null }],
+  });
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+  const d = emitted[emitted.length - 1];
+  assert.equal(d.routes[0].distance, 0);
+  assert.equal(d.peers[0].remoteAs, 0);
+  assert.equal(d.peers[0].prefixes, 0);
+  assert.equal(d.peers[0].updatesSent, 0);
+});
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+test('routing collector parses RouterOS uptime formats correctly', () => {
+  const c = new RoutingCollector({ ros: { on() {} }, io: { emit() {} }, pollMs: 10000, state: {} });
+  assert.equal(c._parseUptime('1d2h3m4s'), 86400 + 7200 + 180 + 4);
+  assert.equal(c._parseUptime('12:34:56'), 12 * 3600 + 34 * 60 + 56);
+  assert.equal(c._parseUptime('30m'), 1800);
+  assert.equal(c._parseUptime(''), 0);
+  assert.equal(c._parseUptime(null), 0);
+});
+
+test('routing collector classifies peers by ASN and description', () => {
+  const c = new RoutingCollector({ ros: { on() {} }, io: { emit() {} }, pollMs: 10000, state: {} });
+  assert.equal(c._classifyPeer(65001, '', ''), 'private');
+  assert.equal(c._classifyPeer(4200000001, '', ''), 'private');
+  assert.equal(c._classifyPeer(13335, 'ix peering', ''), 'ix');
+  assert.equal(c._classifyPeer(1299, 'transit', ''), 'upstream');
+});
+
+test('routing collector normalises BGP state strings', async () => {
+  const emitted = [];
+  const ros = makeRoutingRos({
+    sessionRows: [
+      { name: 'a', 'remote.address': '10.0.0.1', state: 'Established' },
+      { name: 'b', 'remote.address': '10.0.0.2', state: 'Active' },
+      { name: 'c', 'remote.address': '10.0.0.3', state: '', established: 'true' },
+      { name: 'd', 'remote.address': '10.0.0.4', state: 'idle' },
+    ],
+  });
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+  const states = emitted[emitted.length - 1].peers.map(p => p.state);
+  assert.equal(states[0], 'established');
+  assert.equal(states[1], 'active');
+  assert.equal(states[2], 'established');
+  assert.equal(states[3], 'idle');
+});
+
+test('routing collector ghost sessions with no address and no name are excluded', async () => {
+  const emitted = [];
+  const ros = makeRoutingRos({
+    sessionRows: [
+      { name: 'real', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established' },
+      { name: '',     'remote.address': '', state: 'idle' },
+      { name: '?',    'remote.address': '', state: 'idle' },
+    ],
+  });
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+  assert.equal(emitted[emitted.length - 1].peers.length, 1);
+  assert.equal(emitted[emitted.length - 1].peers[0].name, 'real');
+});
+
+test('routing collector legacy bgp/peer/print used when session endpoint returns empty', async () => {
+  const emitted = [];
+  const ros = {
+    connected: true, on() {},
+    write: async (cmd) => {
+      if (cmd.includes('/routing/bgp/session')) return [];
+      if (cmd.includes('/routing/bgp/peer'))    return [{ name: 'legacy', 'remote-address': '10.1.0.1', 'remote-as': '65002', state: 'established', 'prefix-count': '50' }];
+      return [];
+    },
+    stream: (w, cb) => ({ stop() {} }),
+  };
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros, io, pollMs: 10000, state: {} });
+  await collector.resume();
+  const d = emitted[emitted.length - 1];
+  assert.equal(d.peers.length, 1);
+  assert.equal(d.peers[0].remoteAs, 65002);
+});
+
+test('routing collector sets pollMs=0 to signal stream-based delivery', async () => {
+  const emitted = [];
+  const io = { to(room) { return { emit(ev, d) { emitted.push(d); } }; } };
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io, pollMs: 15000, state: {} });
+  await collector.resume();
+  assert.equal(emitted[0].pollMs, 0);
+});
+
+// ── Wireless: proplist removal fixes single-client bug ───────────────────────
+
+test('wireless collector returns all clients without =.proplist= restriction', () => {
+  const WirelessCollector = require('../src/collectors/wireless');
+  const emitted = [];
+  const collector = new WirelessCollector({
+    ros: { connected: true, on() {} },
+    io: { emit(ev, d) { emitted.push({ ev, data: d }); } }, pollMs: 5000, state: {},
+    dhcpLeases: { getNameByMAC: () => null },
+    arp: { getByMAC: () => null },
+  });
+  collector._onBatch('wifi', [
+    { 'mac-address': 'AA:01', 'signal-strength': '-55', interface: 'wifi1', band: '5ghz', uptime: '1h' },
+    { 'mac-address': 'AA:02', 'signal-strength': '-65', interface: 'wifi1', band: '5ghz', uptime: '30m' },
+    { 'mac-address': 'AA:03', 'signal-strength': '-70', interface: 'wifi2', band: '2.4ghz', uptime: '15m' },
+  ]);
+  assert.equal(emitted[0].data.clients.length, 3, 'all 3 clients present');
+  assert.equal(collector.mode, 'wifi');
+});
+
+test('wireless collector stream commands contain no =.proplist= restriction', () => {
+  const WirelessCollector = require('../src/collectors/wireless');
+  const streamCalls = [];
+  const ros = {
+    connected: true, on() {},
+    stream: (words) => { streamCalls.push(words); return { stop() {}, on() {} }; },
+  };
+  const collector = new WirelessCollector({
+    ros, io: { emit() {} }, pollMs: 5000, state: {},
+    dhcpLeases: null, arp: null,
+  });
+  collector._startStream('wifi');
+  assert.equal(streamCalls.length, 1);
+  const hasProplst = streamCalls[0].some(p => String(p).includes('.proplist'));
+  assert.ok(!hasProplst, 'no .proplist in wifi stream command');
+});
+
+test('wireless collector resolves name after DHCP loads without a new RouterOS call', async () => {
+  // The collector schedules a 500ms retry that re-resolves names from the already-
+  // held client list WITHOUT making any new RouterOS API call.
+  const emitted = [];
+  let leasesReady = false;
+  const ros = { connected: true, on() {} };
+  const io = { emit(ev, data) { emitted.push({ ev, data }); } };
+  const dhcpLeases = {
+    getNameByMAC: (mac) => {
+      if (!leasesReady) return null;
+      if (mac === 'AA:BB') return { name: 'Laptop' };
+      if (mac === 'CC:DD') return { name: 'Phone' };
+      return null;
+    },
+  };
+  const collector = new WirelessCollector({
+    ros, io, pollMs: 30000, state: {},
+    dhcpLeases,
+    arp: { getByMAC: () => null },
+  });
+
+  // First batch — DHCP not ready, both clients have empty names
+  collector._onBatch('wifi', [
+    { 'mac-address': 'AA:BB', signal: '-50', interface: 'wifi1' },
+    { 'mac-address': 'CC:DD', signal: '-60', interface: 'wifi1' },
+  ]);
+  assert.equal(emitted.length, 1, 'first batch emits');
+  assert.equal(emitted[0].data.clients.length, 2, 'all clients present on first emit');
+  assert.equal(emitted[0].data.clients[0].name, '', 'names empty before DHCP loads');
+  assert.ok(collector._retryTimer, 'retry timer scheduled');
+
+  // DHCP now available — retry fires within 500ms without a new RouterOS call
+  leasesReady = true;
+  await new Promise(r => setTimeout(r, 600));
+
+  assert.equal(emitted.length, 2, 'retry emits updated names');
+  assert.equal(emitted[1].data.clients.length, 2, 'all clients still present after retry');
+  assert.equal(emitted[1].data.clients[0].name, 'Laptop', 'first client name resolved');
+  assert.equal(emitted[1].data.clients[1].name, 'Phone', 'second client name resolved');
+  assert.equal(collector._retryTimer, null, 'retry stops once all names resolved');
+});
+
+// ── BGP flap detection ────────────────────────────────────────────────────────
+
+test('routing collector flapping is false when peer state is stable', () => {
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io: { emit() {} }, pollMs: 10000, state: {} });
+  collector._sessions.set('10.0.0.1', { name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established' });
+  const peers = collector._buildPeers();
+  assert.equal(peers[0].flapping, false);
+});
+
+test('routing collector flapping is false after only two state changes', () => {
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io: { emit() {} }, pollMs: 10000, state: {} });
+  const session = { name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established' };
+  collector._sessions.set('10.0.0.1', session);
+  collector._buildPeers();                          // initial — records state
+  session.state = 'active';       collector._buildPeers(); // change 1
+  session.state = 'established';
+  const peers = collector._buildPeers();            // change 2 — threshold is 3
+  assert.equal(peers[0].flapping, false);
+});
+
+test('routing collector flapping is true after three state changes within the window', () => {
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io: { emit() {} }, pollMs: 10000, state: {} });
+  const session = { name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established' };
+  collector._sessions.set('10.0.0.1', session);
+  collector._buildPeers();
+  session.state = 'active';       collector._buildPeers(); // change 1
+  session.state = 'established';  collector._buildPeers(); // change 2
+  session.state = 'active';
+  const peers = collector._buildPeers();                   // change 3 → flapping
+  assert.equal(peers[0].flapping, true);
+});
+
+test('routing collector flap window prunes stale entries older than 5 minutes', () => {
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io: { emit() {} }, pollMs: 10000, state: {} });
+  const session = { name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established' };
+  collector._sessions.set('10.0.0.1', session);
+  collector._buildPeers();
+  // Inject two stale flapWindow entries (> 5 min old) representing prior changes
+  const staleTs = Date.now() - 6 * 60 * 1000;
+  collector._peerState.set('10.0.0.1', { lastState: 'established', lastChange: staleTs, flapWindow: [staleTs, staleTs] });
+  // One more state change — stale entries pruned, leaving only 1 recent entry
+  session.state = 'active';
+  const peers = collector._buildPeers();
+  assert.equal(peers[0].flapping, false, 'stale window entries pruned; only 1 recent change remains');
+  assert.equal(collector._peerState.get('10.0.0.1').flapWindow.length, 1, 'flapWindow retains only the recent entry');
+});
+
+test('routing collector peerState is pruned when peer disappears from sessions', () => {
+  const collector = new RoutingCollector({ ros: makeRoutingRos(), io: { emit() {} }, pollMs: 10000, state: {} });
+  const session = { name: 'p1', 'remote.address': '10.0.0.1', 'remote.as': '65001', state: 'established' };
+  collector._sessions.set('10.0.0.1', session);
+  // Trigger flapping
+  session.state = 'active';       collector._buildPeers();
+  session.state = 'established';  collector._buildPeers();
+  session.state = 'active';       collector._buildPeers();
+  assert.ok(collector._peerState.has('10.0.0.1'), 'peerState present while peer is live');
+  // Remove peer; next buildPeers should prune the stale entry
+  collector._sessions.clear();
+  collector._buildPeers();
+  assert.ok(!collector._peerState.has('10.0.0.1'), 'peerState pruned after peer removed from sessions');
+});
